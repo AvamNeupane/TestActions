@@ -3,6 +3,7 @@ name: Notify on Any Workflow Failure
 on:
   workflow_run:
     workflows:
+      - "Update AI Use Cases (demo)"
       - "Failing Test Workflow"
     types: [completed]
 
@@ -10,6 +11,7 @@ permissions:
   contents: read
   actions: read
   models: read
+  issues: write
 
 jobs:
   notify:
@@ -28,7 +30,6 @@ jobs:
           echo "workflow=$WORKFLOW_NAME" >> "$GITHUB_OUTPUT"
           echo "run_url=$RUN_URL" >> "$GITHUB_OUTPUT"
 
-          # Download the log bundle for the failed run
           gh api \
             -H "Accept: application/vnd.github+json" \
             "/repos/${{ github.repository }}/actions/runs/$RUN_ID/logs" \
@@ -74,17 +75,30 @@ jobs:
           echo "$EXPLANATION" >> "$GITHUB_OUTPUT"
           echo "EOF" >> "$GITHUB_OUTPUT"
 
-      - name: Notify Power Automate
+      - name: Create GitHub issue
         env:
-          ERROR_LOG: ${{ steps.info.outputs.log }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_NAME: ${{ steps.info.outputs.workflow }}
+          RUN_URL: ${{ steps.info.outputs.run_url }}
           EXPLANATION: ${{ steps.ai_explain.outputs.explanation }}
+          ERROR_LOG: ${{ steps.info.outputs.log }}
         run: |
-          curl -s -o /dev/null -w "Power Automate responded: %{http_code}\n" -X POST "${{ secrets.POWER_AUTOMATE_URL }}" \
-          -H "Content-Type: application/json" \
-          -d "$(jq -n \
-            --arg repo "${{ github.repository }}" \
-            --arg workflow "${{ steps.info.outputs.workflow }}" \
-            --arg run_url "${{ steps.info.outputs.run_url }}" \
-            --arg explanation "$EXPLANATION" \
-            --arg error_log "$ERROR_LOG" \
-            '{repo: $repo, workflow: $workflow, run_url: $run_url, explanation: $explanation, error_log: $error_log}')"
+          BODY=$(cat <<EOF
+          **Workflow:** $WORKFLOW_NAME
+          **Run:** $RUN_URL
+
+          **AI Explanation / Suggested Fix:**
+
+          $EXPLANATION
+
+          **Error Log (last 150 lines):**
+          \`\`\`
+          $ERROR_LOG
+          \`\`\`
+          EOF
+          )
+
+          gh issue create \
+            --repo "${{ github.repository }}" \
+            --title "Build Failure: $WORKFLOW_NAME" \
+            --body "$BODY"
