@@ -1,0 +1,18 @@
+name: Failing Test Workflow
+
+on:
+  workflow_dispatch:
+
+jobs:
+  fail-on-purpose:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run a step that fails
+        run: |
+          echo "Simulating a build/test failure..."
+          echo "This is where your real build or test command would go."
+          echo "Forcing a failure now for testing the notify pipeline."
+          exit 1
