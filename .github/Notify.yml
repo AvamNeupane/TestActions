@@ -1,0 +1,90 @@
+name: Notify on Any Workflow Failure
+
+on:
+  workflow_run:
+    workflows:
+      - "Failing Test Workflow"
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+  models: read
+
+jobs:
+  notify:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Gather failed run info and logs
+        id: info
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_ID="${{ github.event.workflow_run.id }}"
+          WORKFLOW_NAME="${{ github.event.workflow_run.name }}"
+          RUN_URL="${{ github.event.workflow_run.html_url }}"
+
+          echo "workflow=$WORKFLOW_NAME" >> "$GITHUB_OUTPUT"
+          echo "run_url=$RUN_URL" >> "$GITHUB_OUTPUT"
+
+          # Download the log bundle for the failed run
+          gh api \
+            -H "Accept: application/vnd.github+json" \
+            "/repos/${{ github.repository }}/actions/runs/$RUN_ID/logs" \
+            > logs.zip
+
+          mkdir logs_extracted
+          unzip -q logs.zip -d logs_extracted
+
+          LOG_TAIL=$(find logs_extracted -type f -name "*.txt" -exec cat {} \; | tail -n 150)
+          if [ -z "$LOG_TAIL" ]; then
+            LOG_TAIL="Could not extract log content automatically. See run URL for full details."
+          fi
+
+          echo "log<<EOF" >> "$GITHUB_OUTPUT"
+          echo "$LOG_TAIL" >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Get AI explanation for failure
+        id: ai_explain
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ERROR_LOG: ${{ steps.info.outputs.log }}
+        run: |
+          PAYLOAD=$(jq -n \
+            --arg workflow "${{ steps.info.outputs.workflow }}" \
+            --arg run_url "${{ steps.info.outputs.run_url }}" \
+            --arg log "$ERROR_LOG" \
+            '{
+              model: "openai/gpt-4o",
+              messages: [
+                {role: "user", content: ("Explain this CI/CD pipeline failure in plain language, identify the likely root cause, and suggest a concrete fix.\n\nWorkflow: " + $workflow + "\nRun URL: " + $run_url + "\n\nError log:\n" + $log)}
+              ]
+            }')
+
+          RESPONSE=$(curl -s https://models.github.ai/inference/chat/completions \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD")
+
+          EXPLANATION=$(echo "$RESPONSE" | jq -r '.choices[0].message.content // "AI explanation unavailable: " + (.error.message // "unknown error")')
+
+          echo "explanation<<EOF" >> "$GITHUB_OUTPUT"
+          echo "$EXPLANATION" >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Notify Power Automate
+        env:
+          ERROR_LOG: ${{ steps.info.outputs.log }}
+          EXPLANATION: ${{ steps.ai_explain.outputs.explanation }}
+        run: |
+          curl -s -o /dev/null -w "Power Automate responded: %{http_code}\n" -X POST "${{ secrets.POWER_AUTOMATE_URL }}" \
+          -H "Content-Type: application/json" \
+          -d "$(jq -n \
+            --arg repo "${{ github.repository }}" \
+            --arg workflow "${{ steps.info.outputs.workflow }}" \
+            --arg run_url "${{ steps.info.outputs.run_url }}" \
+            --arg explanation "$EXPLANATION" \
+            --arg error_log "$ERROR_LOG" \
+            '{repo: $repo, workflow: $workflow, run_url: $run_url, explanation: $explanation, error_log: $error_log}')"
